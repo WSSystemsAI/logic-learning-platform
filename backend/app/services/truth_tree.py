@@ -7,6 +7,12 @@ finding counterexamples in TFL and FOL.
 A truth tree systematically explores all possible truth value assignments.
 - If all branches close (contain a contradiction), the argument is valid.
 - If any branch remains open, it provides a counterexample.
+
+FOL Decomposition Rules:
+- T:∀xφ(x) → T:φ(t) for any term t (gamma rule - can repeat)
+- F:∀xφ(x) → F:φ(c) where c is fresh (delta rule - one time)
+- T:∃xφ(x) → T:φ(c) where c is fresh (delta rule - one time)
+- F:∃xφ(x) → F:φ(t) for any term t (gamma rule - can repeat)
 """
 
 from dataclasses import dataclass, field
@@ -14,6 +20,10 @@ from typing import Optional, Union
 from enum import Enum
 
 from .parser.tfl_parser import TFLParser, ASTNode, Atom, TruthValue, Negation, BinaryOp
+from .parser.fol_parser import (
+    FOLParser, Variable, Constant, Predicate, Function,
+    Identity, UniversalQuantifier, ExistentialQuantifier
+)
 
 
 class NodeStatus(Enum):
@@ -31,6 +41,8 @@ class TreeNode:
     source: str = ""  # Where this node came from
     status: NodeStatus = NodeStatus.OPEN
     checked: bool = False
+    is_gamma: bool = False  # Gamma rules (T:∀x, F:∃x) can be reused
+    instantiated_with: set = field(default_factory=set)  # Track which constants used
 
     def to_dict(self) -> dict:
         sign = "T" if self.signed else "F"
@@ -39,7 +51,8 @@ class TreeNode:
             "formula": f"{sign}: {self.formula.to_string()}",
             "source": self.source,
             "status": self.status.value,
-            "checked": self.checked
+            "checked": self.checked,
+            "is_gamma": self.is_gamma
         }
 
 
@@ -49,9 +62,48 @@ class Branch:
     nodes: list[TreeNode] = field(default_factory=list)
     is_closed: bool = False
     closure_reason: Optional[str] = None
+    constants: set = field(default_factory=set)  # Track all constants in branch
+    fresh_constant_counter: int = 0  # For generating fresh constants
 
     def add_node(self, node: TreeNode):
         self.nodes.append(node)
+        # Extract constants from the formula
+        self._extract_constants(node.formula)
+
+    def _extract_constants(self, formula: ASTNode):
+        """Extract all constants from a formula and add to branch's constant set."""
+        if isinstance(formula, Constant):
+            self.constants.add(formula.name)
+        elif isinstance(formula, Predicate) or isinstance(formula, Function):
+            for arg in formula.arguments:
+                self._extract_constants(arg)
+        elif isinstance(formula, Identity):
+            self._extract_constants(formula.left)
+            self._extract_constants(formula.right)
+        elif isinstance(formula, Negation):
+            self._extract_constants(formula.operand)
+        elif isinstance(formula, BinaryOp):
+            self._extract_constants(formula.left)
+            self._extract_constants(formula.right)
+        elif isinstance(formula, (UniversalQuantifier, ExistentialQuantifier)):
+            self._extract_constants(formula.formula)
+
+    def generate_fresh_constant(self) -> str:
+        """Generate a fresh constant name not used in this branch."""
+        while True:
+            # Use c1, c2, c3, etc. for fresh constants
+            self.fresh_constant_counter += 1
+            name = f"c{self.fresh_constant_counter}"
+            if name not in self.constants:
+                self.constants.add(name)
+                return name
+
+    def get_constants(self) -> set:
+        """Get all constants in this branch."""
+        if not self.constants:
+            # Ensure we have at least one constant for instantiation
+            self.constants.add("a")
+        return self.constants
 
     def check_closure(self) -> bool:
         """Check if branch contains a contradiction."""
@@ -73,6 +125,14 @@ class Branch:
                         self.closure_reason = f"Line {node1.line_number} is a contradiction"
                         return True
 
+            # FOL: Check for identity contradictions F:t=t
+            if isinstance(node1.formula, Identity):
+                if not node1.signed:  # F: t = t is a contradiction
+                    if self._formulas_equal(node1.formula.left, node1.formula.right):
+                        self.is_closed = True
+                        self.closure_reason = f"Line {node1.line_number}: F:{node1.formula.to_string()} is a contradiction"
+                        return True
+
         return False
 
     def _formulas_equal(self, f1: ASTNode, f2: ASTNode) -> bool:
@@ -86,12 +146,40 @@ class Branch:
                 assignments[node.formula.name] = node.signed
         return assignments
 
+    def get_predicate_assignments(self) -> dict:
+        """Get predicate extensions from an open branch (for FOL)."""
+        predicates = {}
+        for node in self.nodes:
+            if isinstance(node.formula, Predicate):
+                name = node.formula.name
+                args = tuple(arg.to_string() for arg in node.formula.arguments)
+                if name not in predicates:
+                    predicates[name] = {"true": set(), "false": set()}
+                if node.signed:
+                    predicates[name]["true"].add(args)
+                else:
+                    predicates[name]["false"].add(args)
+        return predicates
+
+    def copy(self) -> "Branch":
+        """Create a copy of this branch."""
+        new_branch = Branch(
+            nodes=self.nodes.copy(),
+            is_closed=self.is_closed,
+            closure_reason=self.closure_reason,
+            constants=self.constants.copy(),
+            fresh_constant_counter=self.fresh_constant_counter
+        )
+        return new_branch
+
     def to_dict(self) -> dict:
         return {
             "nodes": [n.to_dict() for n in self.nodes],
             "is_closed": self.is_closed,
             "closure_reason": self.closure_reason,
-            "assignments": self.get_atoms() if not self.is_closed else None
+            "assignments": self.get_atoms() if not self.is_closed else None,
+            "predicates": self.get_predicate_assignments() if not self.is_closed else None,
+            "constants": list(self.constants)
         }
 
 
@@ -123,14 +211,69 @@ class TruthTree:
 
 class TruthTreeSolver:
     """
-    Builds and solves truth trees for TFL arguments.
+    Builds and solves truth trees for TFL and FOL arguments.
     """
 
     def __init__(self):
-        self.parser = TFLParser()
+        self.tfl_parser = TFLParser()
+        self.fol_parser = FOLParser()
+        self.parser = self.tfl_parser  # Default
         self.line_counter = 0
+        self.logic_type = "TFL"
 
-    def solve(self, premises: list[str], conclusion: str) -> TruthTree:
+    def _substitute(self, formula: ASTNode, var: str, term: ASTNode) -> ASTNode:
+        """Substitute all free occurrences of variable 'var' with 'term'."""
+        if isinstance(formula, Variable):
+            if formula.name == var:
+                return term
+            return formula
+
+        elif isinstance(formula, (Constant, Atom, TruthValue)):
+            return formula
+
+        elif isinstance(formula, Predicate):
+            new_args = [self._substitute(arg, var, term) for arg in formula.arguments]
+            return Predicate(formula.name, new_args)
+
+        elif isinstance(formula, Function):
+            new_args = [self._substitute(arg, var, term) for arg in formula.arguments]
+            return Function(formula.name, new_args)
+
+        elif isinstance(formula, Identity):
+            return Identity(
+                self._substitute(formula.left, var, term),
+                self._substitute(formula.right, var, term)
+            )
+
+        elif isinstance(formula, Negation):
+            return Negation(self._substitute(formula.operand, var, term))
+
+        elif isinstance(formula, BinaryOp):
+            return BinaryOp(
+                formula.operator,
+                self._substitute(formula.left, var, term),
+                self._substitute(formula.right, var, term)
+            )
+
+        elif isinstance(formula, UniversalQuantifier):
+            if formula.variable == var:
+                return formula  # Variable is bound
+            return UniversalQuantifier(
+                formula.variable,
+                self._substitute(formula.formula, var, term)
+            )
+
+        elif isinstance(formula, ExistentialQuantifier):
+            if formula.variable == var:
+                return formula  # Variable is bound
+            return ExistentialQuantifier(
+                formula.variable,
+                self._substitute(formula.formula, var, term)
+            )
+
+        return formula
+
+    def solve(self, premises: list[str], conclusion: str, logic_type: str = "TFL") -> TruthTree:
         """
         Build a truth tree to test validity of an argument.
 
@@ -141,6 +284,13 @@ class TruthTreeSolver:
         """
         tree = TruthTree()
         self.line_counter = 0
+        self.logic_type = logic_type.upper()
+
+        # Select appropriate parser
+        if self.logic_type == "FOL":
+            self.parser = self.fol_parser
+        else:
+            self.parser = self.tfl_parser
 
         # Parse inputs
         parsed_premises = [self.parser.parse(p) for p in premises]
@@ -177,12 +327,19 @@ class TruthTreeSolver:
 
         return tree
 
-    def check_formula(self, formula: str) -> TruthTree:
+    def check_formula(self, formula: str, logic_type: str = "TFL") -> TruthTree:
         """
         Check if a formula is a tautology, contradiction, or contingent.
         """
         tree = TruthTree()
         self.line_counter = 0
+        self.logic_type = logic_type.upper()
+
+        # Select appropriate parser
+        if self.logic_type == "FOL":
+            self.parser = self.fol_parser
+        else:
+            self.parser = self.tfl_parser
 
         parsed = self.parser.parse(formula)
 
@@ -206,7 +363,7 @@ class TruthTreeSolver:
         """Expand all branches until complete."""
         changed = True
         iterations = 0
-        max_iterations = 100  # Prevent infinite loops
+        max_iterations = 150  # Prevent infinite loops (increased for FOL)
 
         while changed and iterations < max_iterations:
             changed = False
@@ -226,8 +383,10 @@ class TruthTreeSolver:
 
                 # Find an unchecked node to expand
                 expanded = False
+
+                # First, try to expand non-gamma rules (they are one-time only)
                 for node in branch.nodes:
-                    if not node.checked and self._can_expand(node):
+                    if not node.checked and self._can_expand(node) and not node.is_gamma:
                         result = self._expand_node(node, branch, tree)
                         node.checked = True
                         if result:
@@ -241,16 +400,57 @@ class TruthTreeSolver:
                             expanded = True
                             break
 
+                # If no non-gamma rules available, try gamma rules
+                if not expanded:
+                    for node in branch.nodes:
+                        if node.is_gamma and self._can_expand_gamma(node, branch):
+                            result = self._expand_gamma_node(node, branch, tree)
+                            if result:
+                                new_branches.extend(result)
+                                changed = True
+                                expanded = True
+                                break
+                            else:
+                                new_branches.append(branch)
+                                changed = True
+                                expanded = True
+                                break
+
                 if not expanded:
                     new_branches.append(branch)
 
             tree.branches = new_branches
 
     def _can_expand(self, node: TreeNode) -> bool:
-        """Check if a node can be expanded."""
-        if isinstance(node.formula, Atom) or isinstance(node.formula, TruthValue):
+        """Check if a node can be expanded (non-gamma rules)."""
+        formula = node.formula
+
+        if isinstance(formula, (Atom, TruthValue)):
             return False
+
+        # Predicates and Constants are atomic in FOL
+        if isinstance(formula, Predicate):
+            return False
+
+        # Identity formulas: T:t=t needs no expansion, F:t=t closes
+        if isinstance(formula, Identity):
+            return False
+
+        # Gamma rules (T:∀x, F:∃x) are handled separately
+        if isinstance(formula, UniversalQuantifier) and node.signed:
+            node.is_gamma = True
+            return False
+        if isinstance(formula, ExistentialQuantifier) and not node.signed:
+            node.is_gamma = True
+            return False
+
         return True
+
+    def _can_expand_gamma(self, node: TreeNode, branch: Branch) -> bool:
+        """Check if a gamma rule can be expanded with new constants."""
+        constants = branch.get_constants()
+        # Can expand if there are constants we haven't instantiated with yet
+        return len(constants - node.instantiated_with) > 0
 
     def _expand_node(
         self,
@@ -313,8 +513,8 @@ class TruthTreeSolver:
                     return None
 
                 else:  # F: φ ∧ ψ - branching
-                    branch1 = Branch(nodes=branch.nodes.copy())
-                    branch2 = Branch(nodes=branch.nodes.copy())
+                    branch1 = branch.copy()
+                    branch2 = branch.copy()
 
                     self.line_counter += 1
                     branch1.add_node(TreeNode(
@@ -338,8 +538,8 @@ class TruthTreeSolver:
 
             elif formula.operator == "or":
                 if signed:  # T: φ ∨ ψ - branching
-                    branch1 = Branch(nodes=branch.nodes.copy())
-                    branch2 = Branch(nodes=branch.nodes.copy())
+                    branch1 = branch.copy()
+                    branch2 = branch.copy()
 
                     self.line_counter += 1
                     branch1.add_node(TreeNode(
@@ -383,8 +583,8 @@ class TruthTreeSolver:
 
             elif formula.operator == "implies":
                 if signed:  # T: φ → ψ - branching (same as F:φ ∨ T:ψ)
-                    branch1 = Branch(nodes=branch.nodes.copy())
-                    branch2 = Branch(nodes=branch.nodes.copy())
+                    branch1 = branch.copy()
+                    branch2 = branch.copy()
 
                     self.line_counter += 1
                     branch1.add_node(TreeNode(
@@ -428,8 +628,8 @@ class TruthTreeSolver:
 
             elif formula.operator == "iff":
                 if signed:  # T: φ ↔ ψ - branching (both true or both false)
-                    branch1 = Branch(nodes=branch.nodes.copy())
-                    branch2 = Branch(nodes=branch.nodes.copy())
+                    branch1 = branch.copy()
+                    branch2 = branch.copy()
 
                     self.line_counter += 1
                     l1 = self.line_counter
@@ -468,8 +668,8 @@ class TruthTreeSolver:
                     return [branch1, branch2]
 
                 else:  # F: φ ↔ ψ - branching (one true, one false)
-                    branch1 = Branch(nodes=branch.nodes.copy())
-                    branch2 = Branch(nodes=branch.nodes.copy())
+                    branch1 = branch.copy()
+                    branch2 = branch.copy()
 
                     self.line_counter += 1
                     l1 = self.line_counter
@@ -506,5 +706,122 @@ class TruthTreeSolver:
                     tree.steps.append(f"Lines {l2}-{self.line_counter}: F:left, T:right (↔ branch 2)")
 
                     return [branch1, branch2]
+
+        # FOL Delta Rules (one-time use, introduce fresh constant)
+
+        # F:∀xφ(x) → F:φ(c) where c is fresh (delta rule)
+        if isinstance(formula, UniversalQuantifier) and not signed:
+            var = formula.variable
+            inner = formula.formula
+            fresh_const_name = branch.generate_fresh_constant()
+            fresh_const = Constant(fresh_const_name)
+
+            instantiated = self._substitute(inner, var, fresh_const)
+
+            self.line_counter += 1
+            new_node = TreeNode(
+                formula=instantiated,
+                signed=False,
+                line_number=self.line_counter,
+                source=f"F:∀ from line {node.line_number} [{var}/{fresh_const_name}]"
+            )
+            branch.add_node(new_node)
+            tree.steps.append(
+                f"Line {self.line_counter}: F: {instantiated.to_string()} "
+                f"(∀ δ-rule from line {node.line_number}, fresh constant {fresh_const_name})"
+            )
+            return None
+
+        # T:∃xφ(x) → T:φ(c) where c is fresh (delta rule)
+        if isinstance(formula, ExistentialQuantifier) and signed:
+            var = formula.variable
+            inner = formula.formula
+            fresh_const_name = branch.generate_fresh_constant()
+            fresh_const = Constant(fresh_const_name)
+
+            instantiated = self._substitute(inner, var, fresh_const)
+
+            self.line_counter += 1
+            new_node = TreeNode(
+                formula=instantiated,
+                signed=True,
+                line_number=self.line_counter,
+                source=f"T:∃ from line {node.line_number} [{var}/{fresh_const_name}]"
+            )
+            branch.add_node(new_node)
+            tree.steps.append(
+                f"Line {self.line_counter}: T: {instantiated.to_string()} "
+                f"(∃ δ-rule from line {node.line_number}, fresh constant {fresh_const_name})"
+            )
+            return None
+
+        return None
+
+    def _expand_gamma_node(
+        self,
+        node: TreeNode,
+        branch: Branch,
+        tree: TruthTree
+    ) -> Optional[list[Branch]]:
+        """
+        Expand a gamma node (T:∀x or F:∃x) with available constants.
+
+        Gamma rules can be applied multiple times with different constants.
+        """
+        formula = node.formula
+        signed = node.signed
+
+        # Get constants we haven't instantiated with yet
+        available_constants = branch.get_constants() - node.instantiated_with
+
+        if not available_constants:
+            return None
+
+        # Pick one constant to instantiate with
+        const_name = sorted(available_constants)[0]  # Deterministic ordering
+        node.instantiated_with.add(const_name)
+        const = Constant(const_name)
+
+        # T:∀xφ(x) → T:φ(c) (gamma rule)
+        if isinstance(formula, UniversalQuantifier) and signed:
+            var = formula.variable
+            inner = formula.formula
+
+            instantiated = self._substitute(inner, var, const)
+
+            self.line_counter += 1
+            new_node = TreeNode(
+                formula=instantiated,
+                signed=True,
+                line_number=self.line_counter,
+                source=f"T:∀ from line {node.line_number} [{var}/{const_name}]"
+            )
+            branch.add_node(new_node)
+            tree.steps.append(
+                f"Line {self.line_counter}: T: {instantiated.to_string()} "
+                f"(∀ γ-rule from line {node.line_number}, constant {const_name})"
+            )
+            return None
+
+        # F:∃xφ(x) → F:φ(c) (gamma rule)
+        if isinstance(formula, ExistentialQuantifier) and not signed:
+            var = formula.variable
+            inner = formula.formula
+
+            instantiated = self._substitute(inner, var, const)
+
+            self.line_counter += 1
+            new_node = TreeNode(
+                formula=instantiated,
+                signed=False,
+                line_number=self.line_counter,
+                source=f"F:∃ from line {node.line_number} [{var}/{const_name}]"
+            )
+            branch.add_node(new_node)
+            tree.steps.append(
+                f"Line {self.line_counter}: F: {instantiated.to_string()} "
+                f"(∃ γ-rule from line {node.line_number}, constant {const_name})"
+            )
+            return None
 
         return None

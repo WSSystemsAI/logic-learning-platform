@@ -333,17 +333,21 @@ class FOLLexer:
                 name = char
                 self.advance()
 
-                # Look ahead
-                self.skip_whitespace()
-                if self.pos < self.length and self.text[self.pos] == "(":
-                    tokens.append(Token(TokenType.FUNCTION, name, start_pos))
-                elif char in self.VARIABLES:
+                # Variables and constants are single letters
+                # Functions can be multi-character or single char followed by (
+                # But single-char variables (xyzwvust) take precedence
+                if char in self.VARIABLES:
                     tokens.append(Token(TokenType.VARIABLE, name, start_pos))
                 elif char in self.CONSTANTS:
                     tokens.append(Token(TokenType.CONSTANT, name, start_pos))
                 else:
-                    # Default to variable
-                    tokens.append(Token(TokenType.VARIABLE, name, start_pos))
+                    # Look ahead to determine if it's a function
+                    self.skip_whitespace()
+                    if self.pos < self.length and self.text[self.pos] == "(":
+                        tokens.append(Token(TokenType.FUNCTION, name, start_pos))
+                    else:
+                        # Default to variable
+                        tokens.append(Token(TokenType.VARIABLE, name, start_pos))
             else:
                 raise SyntaxError(f"Unexpected character '{char}' at position {start_pos}")
 

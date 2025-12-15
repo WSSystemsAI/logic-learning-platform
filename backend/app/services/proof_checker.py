@@ -64,6 +64,10 @@ import itertools
 from .parser.tfl_parser import (
     TFLParser, ASTNode, Atom, TruthValue, Negation, BinaryOp
 )
+from .parser.fol_parser import (
+    FOLParser, Variable, Constant, Predicate, Function,
+    Identity, UniversalQuantifier, ExistentialQuantifier
+)
 
 
 @dataclass
@@ -118,10 +122,13 @@ class Proof:
 class ProofSolver:
     """
     Automatic proof solver using backward chaining with natural deduction.
+    Supports both TFL (Truth-Functional Logic) and FOL (First-Order Logic).
     """
 
     def __init__(self):
-        self.parser = TFLParser()
+        self.tfl_parser = TFLParser()
+        self.fol_parser = FOLParser()
+        self.parser = self.tfl_parser  # Default parser
         self.max_depth = 20  # Prevent infinite loops
         self.line_counter = 0
 
@@ -143,6 +150,12 @@ class ProofSolver:
             Proof object with step-by-step solution
         """
         try:
+            # Select appropriate parser
+            if logic_type.upper() == "FOL":
+                self.parser = self.fol_parser
+            else:
+                self.parser = self.tfl_parser
+
             # Parse inputs
             parsed_premises = [self.parser.parse(p) for p in premises]
             parsed_conclusion = self.parser.parse(conclusion)
@@ -202,6 +215,220 @@ class ProofSolver:
         """Check if two formulas are structurally equal."""
         return self._formula_key(f1) == self._formula_key(f2)
 
+    def _substitute(self, formula: ASTNode, var: str, term: ASTNode) -> ASTNode:
+        """
+        Substitute all free occurrences of variable 'var' with 'term' in formula.
+        Returns a new formula with the substitution applied.
+        """
+        if isinstance(formula, Variable):
+            if formula.name == var:
+                return term
+            return formula
+
+        elif isinstance(formula, Constant):
+            return formula
+
+        elif isinstance(formula, Atom):
+            return formula
+
+        elif isinstance(formula, TruthValue):
+            return formula
+
+        elif isinstance(formula, Predicate):
+            new_args = [self._substitute(arg, var, term) for arg in formula.arguments]
+            return Predicate(formula.name, new_args)
+
+        elif isinstance(formula, Function):
+            new_args = [self._substitute(arg, var, term) for arg in formula.arguments]
+            return Function(formula.name, new_args)
+
+        elif isinstance(formula, Identity):
+            return Identity(
+                self._substitute(formula.left, var, term),
+                self._substitute(formula.right, var, term)
+            )
+
+        elif isinstance(formula, Negation):
+            return Negation(self._substitute(formula.operand, var, term))
+
+        elif isinstance(formula, BinaryOp):
+            return BinaryOp(
+                formula.operator,
+                self._substitute(formula.left, var, term),
+                self._substitute(formula.right, var, term)
+            )
+
+        elif isinstance(formula, UniversalQuantifier):
+            # Don't substitute if the variable is bound by this quantifier
+            if formula.variable == var:
+                return formula
+            return UniversalQuantifier(
+                formula.variable,
+                self._substitute(formula.formula, var, term)
+            )
+
+        elif isinstance(formula, ExistentialQuantifier):
+            # Don't substitute if the variable is bound by this quantifier
+            if formula.variable == var:
+                return formula
+            return ExistentialQuantifier(
+                formula.variable,
+                self._substitute(formula.formula, var, term)
+            )
+
+        return formula
+
+    def _get_all_constants(self, formula: ASTNode) -> set[str]:
+        """Collect all constants used in a formula."""
+        constants = set()
+
+        if isinstance(formula, Constant):
+            constants.add(formula.name)
+        elif isinstance(formula, Predicate) or isinstance(formula, Function):
+            for arg in formula.arguments:
+                constants |= self._get_all_constants(arg)
+        elif isinstance(formula, Identity):
+            constants |= self._get_all_constants(formula.left)
+            constants |= self._get_all_constants(formula.right)
+        elif isinstance(formula, Negation):
+            constants |= self._get_all_constants(formula.operand)
+        elif isinstance(formula, BinaryOp):
+            constants |= self._get_all_constants(formula.left)
+            constants |= self._get_all_constants(formula.right)
+        elif isinstance(formula, (UniversalQuantifier, ExistentialQuantifier)):
+            constants |= self._get_all_constants(formula.formula)
+
+        return constants
+
+    def _get_all_terms(self, proof: 'Proof') -> set[str]:
+        """Get all constants used in the proof so far."""
+        terms = set()
+        for line in proof.lines:
+            terms |= self._get_all_constants(line.formula)
+        for premise in proof.premises:
+            terms |= self._get_all_constants(premise)
+        return terms
+
+    def _generate_fresh_constant(self, used_constants: set[str]) -> Constant:
+        """Generate a fresh constant not in the used set."""
+        # Try a, b, c, d, e, then a1, a2, etc.
+        for c in "abcde":
+            if c not in used_constants:
+                return Constant(c)
+        # Try with numbers
+        i = 1
+        while True:
+            for c in "abcde":
+                name = f"{c}{i}"
+                if name not in used_constants:
+                    return Constant(name)
+            i += 1
+
+    def _can_instantiate_to(
+        self,
+        quantified: ASTNode,
+        target: ASTNode,
+        quantifier_type: str
+    ) -> Optional[ASTNode]:
+        """
+        Check if a quantified formula can be instantiated to match target.
+        Returns the instantiating term if successful, None otherwise.
+
+        quantifier_type: "universal" or "existential"
+        """
+        if quantifier_type == "universal" and isinstance(quantified, UniversalQuantifier):
+            var = quantified.variable
+            inner = quantified.formula
+        elif quantifier_type == "existential" and isinstance(quantified, ExistentialQuantifier):
+            var = quantified.variable
+            inner = quantified.formula
+        else:
+            return None
+
+        # Try to find a term that makes inner[var/term] == target
+        # First, try constants we know about
+        target_constants = self._get_all_constants(target)
+
+        for const_name in target_constants:
+            term = Constant(const_name)
+            instantiated = self._substitute(inner, var, term)
+            if self._formulas_equal(instantiated, target):
+                return term
+
+        # Try variables that might appear free in the target
+        if hasattr(target, 'get_free_variables'):
+            for var_name in target.get_free_variables():
+                term = Variable(var_name)
+                instantiated = self._substitute(inner, var, term)
+                if self._formulas_equal(instantiated, target):
+                    return term
+
+        return None
+
+    def _substitute_term(
+        self,
+        formula: ASTNode,
+        old_term: ASTNode,
+        new_term: ASTNode
+    ) -> Optional[ASTNode]:
+        """
+        Substitute all occurrences of old_term with new_term in formula.
+        Works with constants and variables as terms.
+        """
+        if self._formulas_equal(formula, old_term):
+            return new_term
+
+        if isinstance(formula, (Variable, Constant, Atom, TruthValue)):
+            return formula
+
+        elif isinstance(formula, Predicate):
+            new_args = []
+            for arg in formula.arguments:
+                if self._formulas_equal(arg, old_term):
+                    new_args.append(new_term)
+                else:
+                    subst = self._substitute_term(arg, old_term, new_term)
+                    new_args.append(subst if subst else arg)
+            return Predicate(formula.name, new_args)
+
+        elif isinstance(formula, Function):
+            new_args = []
+            for arg in formula.arguments:
+                if self._formulas_equal(arg, old_term):
+                    new_args.append(new_term)
+                else:
+                    subst = self._substitute_term(arg, old_term, new_term)
+                    new_args.append(subst if subst else arg)
+            return Function(formula.name, new_args)
+
+        elif isinstance(formula, Identity):
+            left = self._substitute_term(formula.left, old_term, new_term)
+            right = self._substitute_term(formula.right, old_term, new_term)
+            return Identity(left if left else formula.left, right if right else formula.right)
+
+        elif isinstance(formula, Negation):
+            inner = self._substitute_term(formula.operand, old_term, new_term)
+            return Negation(inner if inner else formula.operand)
+
+        elif isinstance(formula, BinaryOp):
+            left = self._substitute_term(formula.left, old_term, new_term)
+            right = self._substitute_term(formula.right, old_term, new_term)
+            return BinaryOp(
+                formula.operator,
+                left if left else formula.left,
+                right if right else formula.right
+            )
+
+        elif isinstance(formula, UniversalQuantifier):
+            inner = self._substitute_term(formula.formula, old_term, new_term)
+            return UniversalQuantifier(formula.variable, inner if inner else formula.formula)
+
+        elif isinstance(formula, ExistentialQuantifier):
+            inner = self._substitute_term(formula.formula, old_term, new_term)
+            return ExistentialQuantifier(formula.variable, inner if inner else formula.formula)
+
+        return formula
+
     def _derive(
         self,
         target: ASTNode,
@@ -223,6 +450,40 @@ class ProofSolver:
         # Check if already available
         if target_key in available:
             return available[target_key]
+
+        # FOL: Proactively instantiate universal quantifiers with relevant constants
+        # This helps patterns like ∀x(F(x)->G(x)), F(a) ⊢ G(a)
+        if depth < 3:  # Only do this at shallow depths to avoid explosion
+            target_constants = self._get_all_constants(target)
+            proof_constants = self._get_all_terms(proof)
+            relevant_constants = target_constants | proof_constants | {'a', 'b', 'c'}
+
+            for key, line_num in list(available.items()):
+                formula = self._find_formula_by_line(proof, line_num)
+                if formula and isinstance(formula, UniversalQuantifier):
+                    var = formula.variable
+                    inner = formula.formula
+                    # Instantiate with relevant constants
+                    for const_name in relevant_constants:
+                        const = Constant(const_name)
+                        instantiated = self._substitute(inner, var, const)
+                        inst_key = self._formula_key(instantiated)
+                        if inst_key not in available:
+                            # Add the instantiation to available
+                            self.line_counter += 1
+                            inst_line = ProofLine(
+                                line_number=self.line_counter,
+                                formula=instantiated,
+                                justification=f"∀E {line_num}",
+                                dependencies=[line_num],
+                                subproof_level=subproof_level
+                            )
+                            proof.lines.append(inst_line)
+                            available[inst_key] = self.line_counter
+
+                            # Check if this is what we were looking for
+                            if inst_key == target_key:
+                                return self.line_counter
 
         # EARLY CHECK: Direct commutation (avoid expensive subproof exploration)
         if isinstance(target, BinaryOp) and target.operator in ["and", "or"]:
@@ -1056,6 +1317,241 @@ class ProofSolver:
                     available[target_key] = self.line_counter
                     return self.line_counter
 
+        # ============================================================
+        # FOL RULES (First-Order Logic)
+        # ============================================================
+
+        # 25. Universal Elimination (∀E): ∀xφ(x) ⊢ φ(t)
+        # Look for a universal quantifier that can be instantiated to target
+        for key, line_num in list(available.items()):
+            formula = self._find_formula_by_line(proof, line_num)
+            if formula and isinstance(formula, UniversalQuantifier):
+                term = self._can_instantiate_to(formula, target, "universal")
+                if term:
+                    self.line_counter += 1
+                    line = ProofLine(
+                        line_number=self.line_counter,
+                        formula=target,
+                        justification=f"∀E {line_num}",
+                        dependencies=[line_num],
+                        subproof_level=subproof_level
+                    )
+                    proof.lines.append(line)
+                    available[target_key] = self.line_counter
+                    return self.line_counter
+
+        # 26. Universal Introduction (∀I): φ(a) ⊢ ∀xφ(x)
+        # To derive ∀xφ(x), we need φ(a) where 'a' is arbitrary
+        if isinstance(target, UniversalQuantifier):
+            var = target.variable
+            inner_formula = target.formula
+            used_constants = self._get_all_terms(proof)
+
+            # Try to find a suitable constant instantiation that proves the inner formula
+            # First, try with existing constants to see if we already have φ(c) for some c
+            for const_name in list(used_constants) + ['a', 'b', 'c', 'd', 'e']:
+                const = Constant(const_name)
+                instantiated = self._substitute(inner_formula, var, const)
+                instantiated_key = self._formula_key(instantiated)
+
+                if instantiated_key in available:
+                    # We have φ(c), can we use ∀I?
+                    # Check if c doesn't appear in premises (arbitrary)
+                    const_in_premises = any(
+                        const_name in self._get_all_constants(p) for p in proof.premises
+                    )
+                    if not const_in_premises:
+                        self.line_counter += 1
+                        line = ProofLine(
+                            line_number=self.line_counter,
+                            formula=target,
+                            justification=f"∀I {available[instantiated_key]}",
+                            dependencies=[available[instantiated_key]],
+                            subproof_level=subproof_level
+                        )
+                        proof.lines.append(line)
+                        available[target_key] = self.line_counter
+                        return self.line_counter
+
+            # Try to derive φ(a) with a fresh arbitrary constant
+            fresh_const = self._generate_fresh_constant(used_constants)
+            instantiated = self._substitute(inner_formula, var, fresh_const)
+            instantiated_line = self._derive(
+                instantiated, available, proof, depth + 1, subproof_level
+            )
+            if instantiated_line:
+                self.line_counter += 1
+                line = ProofLine(
+                    line_number=self.line_counter,
+                    formula=target,
+                    justification=f"∀I {instantiated_line}",
+                    dependencies=[instantiated_line],
+                    subproof_level=subproof_level
+                )
+                proof.lines.append(line)
+                available[target_key] = self.line_counter
+                return self.line_counter
+
+        # 27. Existential Introduction (∃I): φ(t) ⊢ ∃xφ(x)
+        if isinstance(target, ExistentialQuantifier):
+            var = target.variable
+            inner_formula = target.formula
+            used_constants = self._get_all_terms(proof)
+
+            # Try to find φ(c) for some constant c
+            for const_name in list(used_constants) + ['a', 'b', 'c', 'd', 'e']:
+                const = Constant(const_name)
+                instantiated = self._substitute(inner_formula, var, const)
+                instantiated_key = self._formula_key(instantiated)
+
+                if instantiated_key in available:
+                    self.line_counter += 1
+                    line = ProofLine(
+                        line_number=self.line_counter,
+                        formula=target,
+                        justification=f"∃I {available[instantiated_key]}",
+                        dependencies=[available[instantiated_key]],
+                        subproof_level=subproof_level
+                    )
+                    proof.lines.append(line)
+                    available[target_key] = self.line_counter
+                    return self.line_counter
+
+            # Try to derive φ(c) for some c
+            for const_name in ['a', 'b', 'c', 'd', 'e']:
+                const = Constant(const_name)
+                instantiated = self._substitute(inner_formula, var, const)
+                instantiated_line = self._derive(
+                    instantiated, available, proof, depth + 1, subproof_level
+                )
+                if instantiated_line:
+                    self.line_counter += 1
+                    line = ProofLine(
+                        line_number=self.line_counter,
+                        formula=target,
+                        justification=f"∃I {instantiated_line}",
+                        dependencies=[instantiated_line],
+                        subproof_level=subproof_level
+                    )
+                    proof.lines.append(line)
+                    available[target_key] = self.line_counter
+                    return self.line_counter
+
+        # 28. Existential Elimination (∃E): ∃xφ(x), [φ(a) ⊢ ψ] ⊢ ψ
+        # Look for existential quantifiers we can eliminate
+        for key, line_num in list(available.items()):
+            formula = self._find_formula_by_line(proof, line_num)
+            if formula and isinstance(formula, ExistentialQuantifier):
+                var = formula.variable
+                inner = formula.formula
+                used_constants = self._get_all_terms(proof)
+
+                # Generate a fresh constant for the witness
+                fresh_const = self._generate_fresh_constant(used_constants)
+
+                # Instantiate with fresh constant
+                instantiated = self._substitute(inner, var, fresh_const)
+
+                # Start subproof assuming φ(a)
+                self.line_counter += 1
+                assumption_line = self.line_counter
+                assumption = ProofLine(
+                    line_number=self.line_counter,
+                    formula=instantiated,
+                    justification=f"Assumption (for ∃E from line {line_num})",
+                    dependencies=[],
+                    subproof_level=subproof_level + 1,
+                    assumption=True
+                )
+                proof.lines.append(assumption)
+
+                # Add to available
+                sub_available = available.copy()
+                sub_available[self._formula_key(instantiated)] = assumption_line
+
+                # Track that this constant is fresh
+                used_constants.add(fresh_const.name)
+
+                # Try to derive target in the subproof
+                target_line = self._derive(
+                    target, sub_available, proof, depth + 1, subproof_level + 1
+                )
+
+                if target_line:
+                    # Check that fresh constant doesn't appear in target
+                    if fresh_const.name not in self._get_all_constants(target):
+                        self.line_counter += 1
+                        line = ProofLine(
+                            line_number=self.line_counter,
+                            formula=target,
+                            justification=f"∃E {line_num}, {assumption_line}-{target_line}",
+                            dependencies=[line_num, assumption_line, target_line],
+                            subproof_level=subproof_level
+                        )
+                        proof.lines.append(line)
+                        available[target_key] = self.line_counter
+                        return self.line_counter
+
+        # 29. Identity Introduction (=I): ⊢ t = t
+        if isinstance(target, Identity):
+            if self._formulas_equal(target.left, target.right):
+                self.line_counter += 1
+                line = ProofLine(
+                    line_number=self.line_counter,
+                    formula=target,
+                    justification="=I",
+                    dependencies=[],
+                    subproof_level=subproof_level
+                )
+                proof.lines.append(line)
+                available[target_key] = self.line_counter
+                return self.line_counter
+
+        # 30. Identity Elimination (=E / Leibniz's Law): t₁ = t₂, φ(t₁) ⊢ φ(t₂)
+        # Look for identity statements we can use
+        for key, line_num in list(available.items()):
+            formula = self._find_formula_by_line(proof, line_num)
+            if formula and isinstance(formula, Identity):
+                # Try both directions: t1=t2 and t2=t1
+                for left_term, right_term in [(formula.left, formula.right),
+                                               (formula.right, formula.left)]:
+                    # If left_term is a constant, look for formulas with it
+                    # that could become target when left is replaced with right
+                    if isinstance(left_term, (Constant, Variable)):
+                        # Search available formulas for φ(left_term)
+                        for other_key, other_line in list(available.items()):
+                            other_formula = self._find_formula_by_line(proof, other_line)
+                            if other_formula and other_line != line_num:
+                                # Try substituting right_term for left_term
+                                # and see if we get target
+                                if isinstance(left_term, Constant):
+                                    var_name = left_term.name
+                                else:
+                                    var_name = left_term.name
+
+                                # Check if other_formula contains the left term
+                                other_constants = self._get_all_constants(other_formula)
+                                if var_name in other_constants or \
+                                   (hasattr(other_formula, 'get_free_variables') and
+                                    var_name in other_formula.get_free_variables()):
+
+                                    # Try the substitution
+                                    substituted = self._substitute_term(
+                                        other_formula, left_term, right_term
+                                    )
+                                    if substituted and self._formulas_equal(substituted, target):
+                                        self.line_counter += 1
+                                        line = ProofLine(
+                                            line_number=self.line_counter,
+                                            formula=target,
+                                            justification=f"=E {line_num}, {other_line}",
+                                            dependencies=[line_num, other_line],
+                                            subproof_level=subproof_level
+                                        )
+                                        proof.lines.append(line)
+                                        available[target_key] = self.line_counter
+                                        return self.line_counter
+
         return None
 
     def _find_formula_by_line(self, proof: Proof, line_num: int) -> Optional[ASTNode]:
@@ -1152,7 +1648,14 @@ class ProofChecker:
 
     def __init__(self):
         self.solver = ProofSolver()
-        self.parser = TFLParser()
+        self.tfl_parser = TFLParser()
+        self.fol_parser = FOLParser()
+
+    def _get_parser(self, logic_type: str = "TFL"):
+        """Get the appropriate parser for the logic type."""
+        if logic_type.upper() == "FOL":
+            return self.fol_parser
+        return self.tfl_parser
 
     def solve_proof(
         self,
@@ -1164,25 +1667,36 @@ class ProofChecker:
         proof = self.solver.solve(premises, conclusion, logic_type)
         return proof.to_dict()
 
-    def check_validity(self, premises: list[str], conclusion: str) -> dict:
+    def check_validity(
+        self,
+        premises: list[str],
+        conclusion: str,
+        logic_type: str = "TFL"
+    ) -> dict:
         """Check if an argument is valid."""
         return self.solver.check_validity(premises, conclusion)
 
-    def generate_truth_table(self, formula: str) -> dict:
+    def generate_truth_table(self, formula: str, logic_type: str = "TFL") -> dict:
         """Generate a truth table for a formula."""
-        parsed = self.parser.parse(formula)
+        parser = self._get_parser(logic_type)
+        parsed = parser.parse(formula)
         return self.solver.generate_truth_table(parsed)
 
-    def parse_formula(self, formula: str) -> dict:
+    def parse_formula(self, formula: str, logic_type: str = "TFL") -> dict:
         """Parse a formula and return its structure."""
         try:
-            parsed = self.parser.parse(formula)
-            return {
+            parser = self._get_parser(logic_type)
+            parsed = parser.parse(formula)
+            result = {
                 "success": True,
                 "formula": parsed.to_string(),
                 "ast": parsed.to_dict(),
-                "atoms": list(parsed.get_atoms())
+                "atoms": list(parsed.get_atoms()) if hasattr(parsed, 'get_atoms') else []
             }
+            # Add free variables for FOL
+            if hasattr(parsed, 'get_free_variables'):
+                result["free_variables"] = list(parsed.get_free_variables())
+            return result
         except Exception as e:
             return {
                 "success": False,
