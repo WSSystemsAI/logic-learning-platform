@@ -13,10 +13,20 @@ dist/
 build/
 *.egg-info/
 
-# Environment files
+# Environment files (NEVER commit these!)
 .env
 .env.local
 .env.*.local
+.env.production
+.env.development
+*.env
+
+# Secrets
+secrets/
+*.pem
+*.key
+credentials.json
+service-account.json
 
 # IDE
 .vscode/
